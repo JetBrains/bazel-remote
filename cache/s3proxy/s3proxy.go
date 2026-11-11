@@ -39,6 +39,18 @@ var (
 		Name: "bazel_remote_s3_cache_misses",
 		Help: "The total number of s3 backend cache misses",
 	})
+	uploadQueueLength = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "bazel_remote_s3_upload_queue_length",
+		Help: "The number of uploads to the s3 backend that wait in the queue",
+	})
+	uploadsDropped = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "bazel_remote_s3_uploads_dropped_total",
+		Help: "The total number of uploads to the s3 backend dropped because the queue was full",
+	})
+	uploadErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "bazel_remote_s3_upload_errors_total",
+		Help: "The total number of uploads to the s3 backend that failed",
+	})
 )
 
 // Used in place of minio's verbose "NoSuchKey" error.
@@ -157,6 +169,8 @@ func logResponse(log cache.Logger, method, bucket, key string, err error) {
 }
 
 func (c *s3Cache) UploadFile(item backendproxy.UploadReq) {
+	uploadQueueLength.Dec()
+
 	_, err := c.mcore.PutObject(
 		context.Background(),
 		c.bucket,                          // bucketName
@@ -173,6 +187,11 @@ func (c *s3Cache) UploadFile(item backendproxy.UploadReq) {
 	)
 
 	logResponse(c.accessLogger, "UPLOAD", c.bucket, c.objectKey(item.Hash, item.Kind), err)
+	if err != nil {
+		uploadErrors.Inc()
+		// The access log is often disabled, and a failed upload is not retried.
+		logResponse(c.errorLogger, "UPLOAD", c.bucket, c.objectKey(item.Hash, item.Kind), err)
+	}
 
 	_ = item.Rc.Close()
 }
@@ -183,6 +202,8 @@ func (c *s3Cache) Put(ctx context.Context, kind cache.EntryKind, hash string, lo
 		return
 	}
 
+	// Incremented before the send, so that an uploader which takes the item at once never makes the gauge negative.
+	uploadQueueLength.Inc()
 	select {
 	case c.uploadQueue <- backendproxy.UploadReq{
 		Hash:        hash,
@@ -192,6 +213,8 @@ func (c *s3Cache) Put(ctx context.Context, kind cache.EntryKind, hash string, lo
 		Rc:          rc,
 	}:
 	default:
+		uploadQueueLength.Dec()
+		uploadsDropped.Inc()
 		c.errorLogger.Printf("too many uploads queued\n")
 		_ = rc.Close()
 	}
