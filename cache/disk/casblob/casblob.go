@@ -600,15 +600,23 @@ func WriteAndClose(zstd zstdimpl.ZstdImpl, r io.Reader, f *os.File, t Compressio
 	}()
 	uncompressedChunk := *chunkBufferPtr
 
-	// Output buffer reused for every chunk, sized to zstd's ZSTD_COMPRESSBOUND
-	// (srcSize + srcSize>>8 for a >= 128 KiB input, the incompressible worst
-	// case) so EncodeAll never grows it. This also bounds the pure-Go
-	// github.com/klauspost/compress/zstd backend for any such size:
+	// Output buffer reused for every chunk, sized to zstd's ZSTD_COMPRESSBOUND of
+	// the largest chunk of this blob, so EncodeAll never grows it. The bound is
+	// srcSize + srcSize>>8, plus up to 64 bytes for an input under 128 KiB.
+	// This also bounds the pure-Go github.com/klauspost/compress/zstd backend:
 	// Encoder.MaxEncodedSize is srcSize + a <=14-byte frame header + 3 bytes per
-	// 64 KiB block (65 B for a 1 MiB chunk), far under the srcSize>>8 margin.
+	// 64 KiB block (65 B for a 1 MiB chunk).
 	// An undersized buffer would only cost a reallocation, never fail, so this
 	// bound is best-effort, not a correctness requirement.
-	compressedChunkBuffer := make([]byte, 0, int(chunkSize+chunkSize>>8))
+	//
+	// Most blobs are far smaller than a chunk. A buffer of a full chunk for each
+	// of them (~1 MiB per upload) dominates the bytes the server allocates under
+	// a heavy upload load, and keeps the garbage collector running back to back.
+	largestChunk := int64(chunkSize)
+	if size < largestChunk {
+		largestChunk = size
+	}
+	compressedChunkBuffer := make([]byte, 0, int(largestChunk+largestChunk>>8+64))
 
 	hasher := sha256.New()
 
