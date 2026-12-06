@@ -1,15 +1,20 @@
 package disk
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"reflect"
-	"strconv"
 	"testing"
 
 	testutils "github.com/buchgr/bazel-remote/v2/utils"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+// testKey returns the lookup key of a distinct CAS item for each n.
+func testKey(n int) string {
+	return fmt.Sprintf("cas/%064x", n)
+}
 
 func checkSizeAndNumItems(t *testing.T, lru *SizedLRU, expSize int64, expNum int) {
 	currentSize := lru.TotalSize()
@@ -32,7 +37,7 @@ func TestBasics(t *testing.T) {
 		t.Fatalf("MaxSize: expected %d, got %d", maxSize, lru.MaxSize())
 	}
 
-	_, found := lru.Get("1")
+	_, found := lru.Get(testKey(1))
 	if found {
 		t.Fatalf("Get: unexpected element found")
 	}
@@ -40,7 +45,7 @@ func TestBasics(t *testing.T) {
 	checkSizeAndNumItems(t, &lru, 0, 0)
 
 	// Add an item
-	aKey := "akey"
+	aKey := testKey(2)
 	anItem := lruItem{size: 5, sizeOnDisk: 5}
 	ok := lru.Add(aKey, anItem)
 	if !ok {
@@ -74,23 +79,23 @@ func TestEviction(t *testing.T) {
 	expectedSizesNumItems := []struct {
 		expBlocks   int64
 		expNumItems int
-		expEvicted  []string
+		expEvicted  []int
 	}{
-		{0, 1, []string{}},                   // 0
-		{1, 2, []string{}},                   // 0, 1
-		{3, 3, []string{}},                   // 0, 1, 2
-		{6, 4, []string{}},                   // 0, 1, 2, 3
-		{10, 5, []string{}},                  // 0, 1, 2, 3, 4
-		{9, 2, []string{"0", "1", "2", "3"}}, // 4, 5
-		{6, 1, []string{"4", "5"}},           // 6
-		{7, 1, []string{"6"}},                // 7
+		{0, 1, []int{}},           // 0
+		{1, 2, []int{}},           // 0, 1
+		{3, 3, []int{}},           // 0, 1, 2
+		{6, 4, []int{}},           // 0, 1, 2, 3
+		{10, 5, []int{}},          // 0, 1, 2, 3, 4
+		{9, 2, []int{0, 1, 2, 3}}, // 4, 5
+		{6, 1, []int{4, 5}},       // 6
+		{7, 1, []int{6}},          // 7
 	}
 
 	var expectedEvictions []string
 
 	for i, thisExpected := range expectedSizesNumItems {
 		item := lruItem{size: int64(i) * BlockSize, sizeOnDisk: int64(i) * BlockSize}
-		ok := lru.Add(strconv.Itoa(i), item)
+		ok := lru.Add(testKey(i), item)
 		if !ok {
 			t.Fatalf("Add: failed adding %d", i)
 		}
@@ -99,7 +104,9 @@ func TestEviction(t *testing.T) {
 		}
 		checkSizeAndNumItems(t, &lru, thisExpected.expBlocks*BlockSize, thisExpected.expNumItems)
 
-		expectedEvictions = append(expectedEvictions, thisExpected.expEvicted...)
+		for _, n := range thisExpected.expEvicted {
+			expectedEvictions = append(expectedEvictions, testKey(n))
+		}
 		if !reflect.DeepEqual(expectedEvictions, evictions) {
 			t.Fatalf("Expecting evictions %v, found %v", expectedEvictions, evictions)
 		}
@@ -110,7 +117,7 @@ func TestRejectBigItem(t *testing.T) {
 	// Bounded caches should reject big items
 	lru := NewSizedLRU(10, nil, 0)
 
-	ok := lru.Add("hello", lruItem{size: 11, sizeOnDisk: 11})
+	ok := lru.Add(testKey(1), lruItem{size: 11, sizeOnDisk: 11})
 	if ok {
 		t.Fatalf("Add succeeded, expected it to fail")
 	}
@@ -122,7 +129,7 @@ func TestReserveZeroAlwaysPossible(t *testing.T) {
 	largeItem := lruItem{size: math.MaxInt64, sizeOnDisk: math.MaxInt64}
 
 	lru := NewSizedLRU(math.MaxInt64, nil, 0)
-	lru.Add("foo", largeItem)
+	lru.Add(testKey(1), largeItem)
 	err := lru.Reserve(0)
 	if err != nil {
 		t.Fatalf("Should always be able to reserve 0, but got: %v", err)
@@ -167,10 +174,10 @@ func TestReserveAtEvictionQueueLimit(t *testing.T) {
 	lru := NewSizedLRU(BlockSize*2, func(string, lruItem) {}, 0)
 	lru.maxSizeHardLimit = BlockSize * 3
 
-	blockSize1Key := "7777"
+	blockSize1Key := testKey(1)
 	blockSize1Item := lruItem{size: BlockSize * 1, sizeOnDisk: BlockSize * 1}
 
-	blockSize2Key := "8888"
+	blockSize2Key := testKey(2)
 	blockSize2Item := lruItem{size: BlockSize * 2, sizeOnDisk: BlockSize * 2}
 
 	// Add large item.
@@ -300,7 +307,7 @@ func TestAddWithSpaceReserved(t *testing.T) {
 		t.Fatalf("Expected to be able to reserve 1, but got: %v", err)
 	}
 
-	ok := lru.Add("hello", lruItem{size: 2, sizeOnDisk: 2})
+	ok := lru.Add(testKey(1), lruItem{size: 2, sizeOnDisk: 2})
 	if ok {
 		t.Fatal("Expected to not be able to add item with size 2")
 	}
@@ -310,7 +317,7 @@ func TestAddWithSpaceReserved(t *testing.T) {
 		t.Fatal("Expected to be able to unreserve 1:", err)
 	}
 
-	ok = lru.Add("hello", lruItem{size: 2, sizeOnDisk: 2})
+	ok = lru.Add(testKey(1), lruItem{size: 2, sizeOnDisk: 2})
 	if !ok {
 		t.Fatal("Expected to be able to add item with size 2")
 	}
