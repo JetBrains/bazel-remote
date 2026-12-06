@@ -1,10 +1,13 @@
 package disk
 
 import (
-	"container/list"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 
 	"github.com/buchgr/bazel-remote/v2/cache"
@@ -17,11 +20,24 @@ type EvictCallback func(key string, value lruItem)
 // SizedLRU is an LRU cache that will keep its total size below maxSize by evicting
 // items.
 // SizedLRU is not thread-safe.
+//
+// The index holds no pointers per item: with tens of millions of items, the
+// garbage collector would otherwise spend most of its time walking them.
 type SizedLRU struct {
-	// Eviction double-linked list. Most recently accessed elements are at the front.
-	ll *list.List
+	// The items, in chunks of nodesPerChunk, referred to by their position.
+	// A single slice would be copied as a whole each time it grows.
+	//
+	// Node 0 is not an item but the root of the eviction double-linked list:
+	// its next node is the most recently used item, its prev node the least
+	// recently used one, and it is its own neighbour when the list is empty.
+	nodes [][]node
+	// Number of nodes ever taken from the chunks, including the root.
+	numNodes uint32
+	// The most recently removed node, or 0. The removed nodes are linked
+	// through next, and are reused before taking new ones.
+	freeNode uint32
 	// Map to access the items in O(1) time
-	cache map[string]*list.Element
+	cache map[lruKey]uint32
 
 	// Total cache size including reserved bytes and estimated filesystem overhead.
 	currentSize int64
@@ -47,7 +63,7 @@ type SizedLRU struct {
 	// of evicting entries can grow very quickly.
 	//
 	// The channel will have capacity 1, so it can hold at most one slice
-	// of entry pointers at a time.
+	// of entries at a time.
 	//
 	// The consumer of the channel does not need to acquire the diskCache.mu
 	// mutex.
@@ -56,7 +72,7 @@ type SizedLRU struct {
 	// Put requests, by allowing them to start writing the file earlier.
 	// This also improves latency for other requests by not having to hold
 	// the diskCache.mu mutex during file system remove syscalls.
-	queuedEvictionsChan chan []*entry
+	queuedEvictionsChan chan []entry
 
 	onEvict EvictCallback
 
@@ -87,11 +103,70 @@ type SizedLRU struct {
 	queuedEvictionsSize atomic.Int64
 }
 
-type entry struct {
-	// This is used to identify cache items. For non-test code,
-	// this is a string of the form "<keyspace>/<hash>"
-	key string
+// lruKey identifies a cache item: the entry kind followed by the SHA256 hash.
+// It is the binary form of a "<kind>/<hash>" lookup key.
+type lruKey [1 + sha256.Size]byte
 
+func parseLruKey(s string) (key lruKey, ok bool) {
+	prefix, hash, _ := strings.Cut(s, "/")
+	if len(hash) != hex.EncodedLen(sha256.Size) {
+		return key, false
+	}
+	for _, kind := range []cache.EntryKind{cache.AC, cache.CAS, cache.RAW} {
+		if prefix == kind.String() {
+			key[0] = byte(kind)
+			_, err := hex.Decode(key[1:], []byte(hash))
+			return key, err == nil
+		}
+	}
+	return key, false
+}
+
+func (k lruKey) String() string {
+	return cache.LookupKey(cache.EntryKind(k[0]), hex.EncodeToString(k[1:]))
+}
+
+// The longest lruItem.random that the index can store.
+const maxRandomLen = 14
+
+// node is an item of the index, and an element of its eviction list.
+// It must not contain pointers, see SizedLRU.
+type node struct {
+	// See lruItem.
+	size       int64
+	sizeOnDisk int64
+
+	// Positions of the neighbours in the eviction list.
+	prev, next uint32
+
+	key    lruKey
+	legacy bool
+	// lruItem.random, padded with zero bytes.
+	random [maxRandomLen]byte
+}
+
+func (n *node) item() lruItem {
+	return lruItem{
+		size:       n.size,
+		sizeOnDisk: n.sizeOnDisk,
+		random:     string(bytes.TrimRight(n.random[:], "\x00")),
+		legacy:     n.legacy,
+	}
+}
+
+func (n *node) setItem(value lruItem) {
+	n.size = value.size
+	n.sizeOnDisk = value.sizeOnDisk
+	n.legacy = value.legacy
+	n.random = [maxRandomLen]byte{}
+	copy(n.random[:], value.random)
+}
+
+const nodesPerChunk = 1 << 14
+
+// An evicted item, waiting to be removed from the file system.
+type entry struct {
+	key   lruKey
 	value lruItem
 }
 
@@ -103,9 +178,11 @@ const BlockSize = 4096
 func NewSizedLRU(maxSize int64, onEvict EvictCallback, initialCapacity int) SizedLRU {
 	return SizedLRU{
 		maxSize: maxSize,
-		ll:      list.New(),
-		cache:   make(map[string]*list.Element, initialCapacity),
-		onEvict: onEvict,
+		// The root of the eviction list.
+		nodes:    [][]node{make([]node, nodesPerChunk)},
+		numNodes: 1,
+		cache:    make(map[lruKey]uint32, initialCapacity),
+		onEvict:  onEvict,
 
 		gaugeCacheSizeBytes: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "bazel_remote_disk_cache_size_bytes",
@@ -140,7 +217,7 @@ func NewSizedLRU(maxSize int64, onEvict EvictCallback, initialCapacity int) Size
 				1:    0,
 			},
 		}),
-		queuedEvictionsChan: make(chan []*entry, 1),
+		queuedEvictionsChan: make(chan []entry, 1),
 	}
 }
 
@@ -165,7 +242,9 @@ func (c *SizedLRU) RegisterMetrics() {
 // Add adds a (key, value) to the cache, evicting items as necessary.
 // Add returns false and does not add the item if the item size is
 // larger than the maximum size of the cache, or if the item cannot
-// be added to the cache because too much space is reserved.
+// be added to the cache because too much space is reserved, or if
+// the key is not of the form "<kind>/<sha256 hash>", or if value.random
+// is longer than maxRandomLen.
 //
 // Note that this function rounds file sizes up to the nearest
 // BlockSize (4096) bytes, as an estimate of actual disk usage since
@@ -180,6 +259,11 @@ func (c *SizedLRU) addExisting(key string, value lruItem) (ok bool) {
 }
 
 func (c *SizedLRU) add(key string, value lruItem, updateMetrics bool) (ok bool) {
+
+	k, ok := parseLruKey(key)
+	if !ok || len(value.random) > maxRandomLen {
+		return false
+	}
 
 	roundedUpSizeOnDisk := roundUp4k(value.sizeOnDisk)
 
@@ -198,38 +282,40 @@ func (c *SizedLRU) add(key string, value lruItem, updateMetrics bool) (ok bool) 
 	c.calcTotalDiskSizeAndUpdatePeak(roundedUpSizeOnDisk)
 
 	var sizeDelta, uncompressedSizeDelta int64
-	if ee, ok := c.cache[key]; ok {
-		sizeDelta = roundedUpSizeOnDisk - roundUp4k(ee.Value.(*entry).value.sizeOnDisk)
+	if i, ok := c.cache[k]; ok {
+		n := c.node(i)
+		sizeDelta = roundedUpSizeOnDisk - roundUp4k(n.sizeOnDisk)
 		if c.reservedSize+sizeDelta > c.maxSize {
 			return false
 		}
-		uncompressedSizeDelta = roundUp4k(value.size) - roundUp4k(ee.Value.(*entry).value.size)
-		c.ll.MoveToFront(ee)
+		uncompressedSizeDelta = roundUp4k(value.size) - roundUp4k(n.size)
+		c.moveToFront(i)
 		if updateMetrics {
-			c.counterOverwrittenBytes.Add(float64(ee.Value.(*entry).value.sizeOnDisk))
+			c.counterOverwrittenBytes.Add(float64(n.sizeOnDisk))
 		}
 
-		kv := ee.Value.(*entry)
-		kvCopy := &entry{kv.key, kv.value}
-		c.appendEvictionToQueue(kvCopy)
+		c.appendEvictionToQueue(entry{k, n.item()})
 
-		ee.Value.(*entry).value = value
+		n.setItem(value)
 	} else {
 		sizeDelta = roundedUpSizeOnDisk
 		if c.reservedSize+sizeDelta > c.maxSize {
 			return false
 		}
 		uncompressedSizeDelta = roundUp4k(value.size)
-		ele := c.ll.PushFront(&entry{key, value})
-		c.cache[key] = ele
+		i := c.newNode()
+		n := c.node(i)
+		n.key = k
+		n.setItem(value)
+		c.pushFront(i)
+		c.cache[k] = i
 	}
 
 	// Eviction. This is needed even if the key was already present, since the size of the
 	// value might have changed, pushing the total size over maxSize.
 	for c.currentSize+sizeDelta > c.maxSize {
-		ele := c.ll.Back()
-		if ele != nil {
-			c.removeElement(ele)
+		if lru := c.node(0).prev; lru != 0 {
+			c.removeNode(lru)
 		}
 	}
 
@@ -251,9 +337,11 @@ func (c *SizedLRU) finishAddingExisting() {
 
 // Get looks up a key in the cache, and marks the item as the most recently used one.
 func (c *SizedLRU) Get(key string) (item lruItem, ok bool) {
-	if ele, hit := c.cache[key]; hit {
-		c.ll.MoveToFront(ele)
-		return ele.Value.(*entry).value, true
+	if k, ok := parseLruKey(key); ok {
+		if i, hit := c.cache[k]; hit {
+			c.moveToFront(i)
+			return c.node(i).item(), true
+		}
 	}
 
 	return lruItem{}, false
@@ -261,9 +349,11 @@ func (c *SizedLRU) Get(key string) (item lruItem, ok bool) {
 
 // Remove removes a (key, value) from the cache.
 func (c *SizedLRU) RemoveKey(key string) {
-	if elem, hit := c.cache[key]; hit {
-		c.removeElement(elem)
-		c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
+	if k, ok := parseLruKey(key); ok {
+		if i, hit := c.cache[k]; hit {
+			c.removeNode(i)
+			c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
+		}
 	}
 }
 
@@ -371,9 +461,8 @@ func (c *SizedLRU) Reserve(size int64) error {
 
 	// Evict elements until we are able to reserve enough space.
 	for sumLargerThan(size, c.currentSize, c.maxSize) {
-		ele := c.ll.Back()
-		if ele != nil {
-			c.removeElement(ele)
+		if lru := c.node(0).prev; lru != 0 {
+			c.removeNode(lru)
 		} else {
 			return internalErr(errReservation) // This should have been caught at the start.
 		}
@@ -406,14 +495,55 @@ func (c *SizedLRU) Unreserve(size int64) error {
 	return nil
 }
 
-func (c *SizedLRU) removeElement(e *list.Element) {
-	c.ll.Remove(e)
-	kv := e.Value.(*entry)
-	delete(c.cache, kv.key)
-	c.currentSize -= roundUp4k(kv.value.sizeOnDisk)
-	c.uncompressedSize -= roundUp4k(kv.value.size)
-	c.counterEvictedBytes.Add(float64(kv.value.sizeOnDisk))
-	c.appendEvictionToQueue(kv)
+func (c *SizedLRU) node(i uint32) *node {
+	return &c.nodes[i/nodesPerChunk][i%nodesPerChunk]
+}
+
+// newNode returns the position of a node that is not in use.
+func (c *SizedLRU) newNode() uint32 {
+	if i := c.freeNode; i != 0 {
+		c.freeNode = c.node(i).next
+		return i
+	}
+
+	if int(c.numNodes) == len(c.nodes)*nodesPerChunk {
+		c.nodes = append(c.nodes, make([]node, nodesPerChunk))
+	}
+	c.numNodes++
+	return c.numNodes - 1
+}
+
+// unlink takes node i out of the eviction list.
+func (c *SizedLRU) unlink(i uint32) {
+	n := c.node(i)
+	c.node(n.prev).next = n.next
+	c.node(n.next).prev = n.prev
+}
+
+// pushFront makes node i, which is not in the eviction list, the most recently used one.
+func (c *SizedLRU) pushFront(i uint32) {
+	n, root := c.node(i), c.node(0)
+	n.prev, n.next = 0, root.next
+	c.node(root.next).prev = i
+	root.next = i
+}
+
+func (c *SizedLRU) moveToFront(i uint32) {
+	c.unlink(i)
+	c.pushFront(i)
+}
+
+func (c *SizedLRU) removeNode(i uint32) {
+	n := c.node(i)
+	c.unlink(i)
+	delete(c.cache, n.key)
+	c.currentSize -= roundUp4k(n.sizeOnDisk)
+	c.uncompressedSize -= roundUp4k(n.size)
+	c.counterEvictedBytes.Add(float64(n.sizeOnDisk))
+	c.appendEvictionToQueue(entry{n.key, n.item()})
+
+	n.next = c.freeNode
+	c.freeNode = i
 }
 
 // Round n up to the nearest multiple of BlockSize (4096).
@@ -423,27 +553,26 @@ func roundUp4k(n int64) int64 {
 
 // Get the back item of the LRU cache.
 func (c *SizedLRU) getTailItem() (string, lruItem, bool) {
-	ele := c.ll.Back()
-	if ele != nil {
-		kv := ele.Value.(*entry)
-		return kv.key, kv.value, true
+	if lru := c.node(0).prev; lru != 0 {
+		n := c.node(lru)
+		return n.key.String(), n.item(), true
 	}
 	return "", lruItem{}, false
 }
 
 // Append an entry to the eviction queue. The entry must have been removed
-// from SizedLRU.ll before being sent to this method.
+// from the eviction list before being sent to this method.
 //
 // The diskCache.mu mutex should be held when invoking this method (to prevent
 // queuedEvictionsChan from potentially becoming full and blocking calls).
-func (c *SizedLRU) appendEvictionToQueue(e *entry) {
+func (c *SizedLRU) appendEvictionToQueue(e entry) {
 	c.queuedEvictionsSize.Add(e.value.sizeOnDisk)
 
 	select {
 	case queuedEvictions := <-c.queuedEvictionsChan:
 		c.queuedEvictionsChan <- append(queuedEvictions, e)
 	default:
-		c.queuedEvictionsChan <- []*entry{e}
+		c.queuedEvictionsChan <- []entry{e}
 	}
 }
 
@@ -456,7 +585,7 @@ func (c *SizedLRU) performQueuedEvictions() {
 	sliceOfEntries := <-c.queuedEvictionsChan
 
 	for _, kv := range sliceOfEntries {
-		c.onEvict(kv.key, kv.value)
+		c.onEvict(kv.key.String(), kv.value)
 		c.queuedEvictionsSize.Add(-kv.value.sizeOnDisk)
 	}
 }

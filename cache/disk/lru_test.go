@@ -1,8 +1,10 @@
 package disk
 
 import (
+	"container/list"
 	"fmt"
 	"math"
+	"math/rand"
 	"net/http"
 	"reflect"
 	"testing"
@@ -321,4 +323,152 @@ func TestAddWithSpaceReserved(t *testing.T) {
 	if !ok {
 		t.Fatal("Expected to be able to add item with size 2")
 	}
+}
+
+func TestLruKey(t *testing.T) {
+	hash := fmt.Sprintf("%064x", 0xabcdef)
+
+	for _, s := range []string{"ac/" + hash, "cas/" + hash, "raw/" + hash} {
+		key, ok := parseLruKey(s)
+		if !ok || key.String() != s {
+			t.Fatalf("Expected %q to round-trip, got %q (ok: %t)", s, key.String(), ok)
+		}
+	}
+
+	for _, s := range []string{"", hash, "foo/" + hash, "cas/" + hash[1:], "cas/" + hash + "0", "cas/g" + hash[1:]} {
+		if _, ok := parseLruKey(s); ok {
+			t.Fatalf("Expected %q to be rejected", s)
+		}
+	}
+}
+
+func TestRejectUnstorableItem(t *testing.T) {
+	lru := NewSizedLRU(BlockSize, nil, 0)
+
+	if lru.Add("hello", lruItem{size: 1, sizeOnDisk: 1}) {
+		t.Fatal("Expected a malformed key to be rejected")
+	}
+
+	tooLong := lruItem{size: 1, sizeOnDisk: 1, random: "123456789012345"}
+	if lru.Add(testKey(1), tooLong) {
+		t.Fatal("Expected a too long random string to be rejected")
+	}
+
+	checkSizeAndNumItems(t, &lru, 0, 0)
+}
+
+// The garbage collector does not scan memory that holds no pointers, which
+// is what keeps an index of tens of millions of items cheap for it.
+func TestIndexHoldsNoPointers(t *testing.T) {
+	for _, v := range []any{node{}, lruKey{}} {
+		if typ := reflect.TypeOf(v); hasPointers(typ) {
+			t.Fatalf("%v must not contain pointers", typ)
+		}
+	}
+}
+
+func hasPointers(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int64, reflect.Uint8, reflect.Uint32:
+		return false
+	case reflect.Array:
+		return hasPointers(t.Elem())
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if hasPointers(t.Field(i).Type) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// Compare the index with a model of it, over random operations.
+func TestRandomOperations(t *testing.T) {
+	const numKeys = 3 * nodesPerChunk
+	const maxItems = 2 * nodesPerChunk // More than a chunk of nodes.
+
+	evicted := map[string]lruItem{}
+	lru := NewSizedLRU(maxItems*BlockSize, func(key string, value lruItem) {
+		evicted[key] = value
+	}, 0)
+
+	// The model: keys from the least to the most recently used, and their items.
+	order := list.New()
+	elems := map[string]*list.Element{}
+	items := map[string]lruItem{}
+
+	forget := func(key string) {
+		order.Remove(elems[key])
+		delete(elems, key)
+		delete(items, key)
+	}
+
+	rnd := rand.New(rand.NewSource(1))
+	for op := 0; op < 20*numKeys; op++ {
+		key := testKey(rnd.Intn(numKeys))
+		if op < maxItems {
+			key = testKey(op) // Fill the cache first.
+		}
+		expected, known := items[key]
+
+		switch rnd.Intn(10) {
+		case 0:
+			lru.RemoveKey(key)
+			if known {
+				forget(key)
+			}
+		case 1, 2, 3:
+			item, found := lru.Get(key)
+			if found != known || item != expected {
+				t.Fatalf("Get(%q): expected %v (found: %t), got %v (found: %t)", key, expected, known, item, found)
+			}
+			if known {
+				order.MoveToBack(elems[key])
+			}
+		default:
+			item := lruItem{size: 1, sizeOnDisk: 1, random: fmt.Sprint(op), legacy: op%2 == 0}
+			if !lru.Add(key, item) {
+				t.Fatalf("Add(%q) failed", key)
+			}
+			if known {
+				forget(key)
+			} else if order.Len() == maxItems {
+				forget(order.Front().Value.(string))
+			}
+			elems[key] = order.PushBack(key)
+			items[key] = item
+		}
+
+		if lru.Len() != order.Len() {
+			t.Fatalf("Expected %d items, found %d", order.Len(), lru.Len())
+		}
+		if order.Len() > 0 {
+			expectedKey := order.Front().Value.(string)
+			key, item, _ := lru.getTailItem()
+			if key != expectedKey || item != items[key] {
+				t.Fatalf("Expected the least recently used item to be %q %v, found %q %v", expectedKey, items[expectedKey], key, item)
+			}
+		}
+	}
+
+	if int(lru.numNodes) > maxItems+2 {
+		t.Fatalf("Expected removed nodes to be reused, but %d were taken for at most %d items", lru.numNodes, maxItems)
+	}
+
+	// Removing the remaining items hands them over to the eviction callback as they were added.
+	for len(lru.queuedEvictionsChan) > 0 {
+		lru.performQueuedEvictions()
+	}
+	for key := range items {
+		lru.RemoveKey(key)
+	}
+	lru.performQueuedEvictions()
+	for key, item := range items {
+		if evicted[key] != item {
+			t.Fatalf("Expected %q to be evicted as %v, got %v", key, item, evicted[key])
+		}
+	}
+	checkSizeAndNumItems(t, &lru, 0, 0)
 }
