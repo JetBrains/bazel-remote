@@ -249,14 +249,14 @@ func (c *SizedLRU) finishAddingExisting() {
 	c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
 }
 
-// Get looks up a key in the cache. The lruItem is only valid if *list.Element is not nil.
-func (c *SizedLRU) Get(key string) (lruItem, *list.Element) {
+// Get looks up a key in the cache, and marks the item as the most recently used one.
+func (c *SizedLRU) Get(key string) (item lruItem, ok bool) {
 	if ele, hit := c.cache[key]; hit {
 		c.ll.MoveToFront(ele)
-		return ele.Value.(*entry).value, ele
+		return ele.Value.(*entry).value, true
 	}
 
-	return lruItem{}, nil
+	return lruItem{}, false
 }
 
 // Remove removes a (key, value) from the cache.
@@ -265,12 +265,6 @@ func (c *SizedLRU) RemoveKey(key string) {
 		c.removeElement(elem)
 		c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
 	}
-}
-
-// Remove a *list.Element from the cache.
-func (c *SizedLRU) RemoveElement(elem *list.Element) {
-	c.removeElement(elem)
-	c.gaugeCacheLogicalBytes.Set(float64(c.uncompressedSize))
 }
 
 // Len returns the number of items in the cache

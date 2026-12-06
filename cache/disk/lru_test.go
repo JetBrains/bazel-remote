@@ -32,8 +32,8 @@ func TestBasics(t *testing.T) {
 		t.Fatalf("MaxSize: expected %d, got %d", maxSize, lru.MaxSize())
 	}
 
-	_, listElem := lru.Get("1")
-	if listElem != nil {
+	_, found := lru.Get("1")
+	if found {
 		t.Fatalf("Get: unexpected element found")
 	}
 
@@ -47,8 +47,8 @@ func TestBasics(t *testing.T) {
 		t.Fatalf("Add: failed inserting item")
 	}
 
-	getItem, listElem := lru.Get(aKey)
-	if listElem == nil {
+	getItem, found := lru.Get(aKey)
+	if !found {
 		t.Fatalf("Get: failed getting item")
 	}
 	if getItem.size != anItem.size {

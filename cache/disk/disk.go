@@ -454,8 +454,8 @@ func (c *diskCache) availableOrTryProxy(kind cache.EntryKind, hash string, size 
 	c.mu.Lock()
 
 	key := cache.LookupKey(kind, hash)
-	item, listElem := c.lru.Get(key)
-	if listElem != nil {
+	item, found := c.lru.Get(key)
+	if found {
 		c.mu.Unlock() // We expect a cache hit below.
 		locked = false
 
@@ -471,13 +471,13 @@ func (c *diskCache) availableOrTryProxy(kind cache.EntryKind, hash string, size 
 				fastPath = false
 
 				c.mu.Lock()
-				item, listElem = c.lru.Get(key)
-				if listElem != nil {
+				item, found = c.lru.Get(key)
+				if found {
 					blobPath = path.Join(c.dir, c.FileLocation(kind, item.legacy, hash, item.size, item.random))
 					f, err = os.Open(blobPath)
 					if err != nil {
 						// We will log the error below, while not holding the lock.
-						c.lru.RemoveElement(listElem)
+						c.lru.RemoveKey(key)
 					}
 				}
 				c.mu.Unlock()
@@ -511,7 +511,7 @@ func (c *diskCache) availableOrTryProxy(kind cache.EntryKind, hash string, size 
 					_ = f.Close()
 
 					c.mu.Lock()
-					c.lru.RemoveElement(listElem)
+					c.lru.RemoveKey(key)
 					c.mu.Unlock()
 				} else {
 					return rc, item.size, false, nil
@@ -817,8 +817,7 @@ func (c *diskCache) Contains(ctx context.Context, kind cache.EntryKind, hash str
 	key := cache.LookupKey(kind, hash)
 
 	c.mu.Lock()
-	item, listElem := c.lru.Get(key)
-	exists := listElem != nil
+	item, exists := c.lru.Get(key)
 	if exists {
 		foundSize = item.size
 	}

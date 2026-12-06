@@ -186,12 +186,12 @@ func (c *diskCache) findMissingLocalCAS(blobs []*pb.Digest) int {
 
 		foundSize := int64(-1)
 		key = cache.LookupKey(cache.CAS, blobs[i].Hash)
-		item, listElem := c.lru.Get(key)
-		if listElem != nil {
+		item, found := c.lru.Get(key)
+		if found {
 			foundSize = item.size
 		}
 
-		if listElem != nil && !isSizeMismatch(blobs[i].SizeBytes, foundSize) {
+		if found && !isSizeMismatch(blobs[i].SizeBytes, foundSize) {
 			c.accessLogger.Printf("GRPC CAS HEAD %s OK", blobs[i].Hash)
 			blobs[i] = nil
 		} else {
